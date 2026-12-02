@@ -2,7 +2,6 @@ import io
 import re
 import zipfile
 from copy import copy
-from difflib import SequenceMatcher
 
 import pandas as pd
 import streamlit as st
@@ -98,16 +97,22 @@ def unique_manufacturers(rows, manufacturer_cols, headers, part_cols):
                 names.add(value)
     return sorted(names, key=str.casefold)
 
-def suggest_group(name, existing, threshold=91):
-    """Suggest a close existing name; never merge automatically."""
-    best, best_score = None, 0
-    for candidate in existing:
-        score = fuzz.token_set_ratio(norm(name), norm(candidate))
-        if score > best_score:
-            best, best_score = candidate, score
-    if best_score >= threshold:
-        return best, best_score
-    return name, best_score
+def manufacturer_match_score(name, candidate):
+    """Score two manufacturer labels using token and character similarity."""
+    left = re.sub(r"\b(incorporated|inc|limited|ltd|llc|gmbh|ag|corp|corporation|co|company|spa|srl)\b", " ", clean_text(name).casefold())
+    right = re.sub(r"\b(incorporated|inc|limited|ltd|llc|gmbh|ag|corp|corporation|co|company|spa|srl)\b", " ", clean_text(candidate).casefold())
+    left = re.sub(r"[^a-z0-9]+", " ", left).strip()
+    right = re.sub(r"[^a-z0-9]+", " ", right).strip()
+    if not left or not right:
+        return 0
+    return round(max(fuzz.token_set_ratio(left, right), fuzz.WRatio(left, right)), 1)
+
+
+def similar_manufacturers(name, candidates, limit=8):
+    """Return ranked alternatives; suggestions never change a group by themselves."""
+    ranked = [(candidate, manufacturer_match_score(name, candidate))
+              for candidate in candidates if candidate != name]
+    return sorted(ranked, key=lambda item: (-item[1], item[0].casefold()))[:limit]
 
 # ------------------------------- Excel export --------------------------------
 
@@ -263,37 +268,50 @@ all_names = sorted({
 }, key=str.casefold)
 
 st.subheader("2. Review manufacturer names")
-st.caption("Names with the same Group name will be merged. Similarity suggestions are hints only; nothing is merged until you approve it.")
-mapping_rows = []
-for name in all_names:
-    suggested, score = suggest_group(name, [n for n in all_names if n != name])
-    # Only prefill suggestion if very strong; user still confirms by pressing Process.
-    default_group = name
-    mapping_rows.append({
-        "Detected name": name,
-        "Suggested match": suggested if score >= 91 else "",
-        "Similarity": f"{score}%" if score else "",
-        "Group name (edit to merge)": default_group
-    })
-
-mapping_df = pd.DataFrame(mapping_rows)
-edited_mapping = st.data_editor(
-    mapping_df,
-    use_container_width=True,
-    hide_index=True,
-    disabled=["Detected name", "Suggested match", "Similarity"],
-    column_config={
-        "Detected name": st.column_config.TextColumn(width="large"),
-        "Suggested match": st.column_config.TextColumn(width="large"),
-        "Similarity": st.column_config.TextColumn(width="small"),
-        "Group name (edit to merge)": st.column_config.TextColumn(width="large", required=True)
-    },
-    key=f"mapping_{uploaded.name}_{sheet_name}"
+st.caption(
+    "Choose the final group for each detected name. The suggested matches are only shortcuts; "
+    "names stay separate unless you deliberately assign them to the same group."
 )
-name_to_group = {
-    clean_text(row["Detected name"]): clean_text(row["Group name (edit to merge)"]) or clean_text(row["Detected name"])
-    for _, row in edited_mapping.iterrows()
-}
+
+with st.expander("＋ Create your own manufacturer group names", expanded=True):
+    custom_names_text = st.text_area(
+        "Add one or more clean manufacturer names (one per line)",
+        placeholder="Example:\nFlowserve\nPeroni Pumps\nMy preferred manufacturer name",
+        key=f"custom_manufacturers_{uploaded.name}_{sheet_name}",
+        help="These names become selectable for every detected manufacturer below."
+    )
+custom_names = list(dict.fromkeys(
+    clean_text(line) for line in custom_names_text.splitlines() if clean_text(line)
+))
+
+# Custom names are included in every selector, so a name you add above can be
+# selected for any detected manufacturer during this same review pass.
+all_group_options = list(dict.fromkeys(all_names + custom_names))
+name_to_group = {}
+
+for index, name in enumerate(all_names):
+    matches = similar_manufacturers(name, all_group_options, limit=8)
+    suggested_names = [candidate for candidate, _score in matches]
+    # Suggestions appear first; the rest of the complete list remains searchable.
+    ordered_options = list(dict.fromkeys([name] + suggested_names + all_group_options))
+
+    with st.container(border=True):
+        st.markdown(f"**{name}**")
+        if matches:
+            st.caption("Closest matches: " + "  ·  ".join(
+                f"{candidate} ({score:.1f}%)" for candidate, score in matches[:5]
+            ))
+        else:
+            st.caption("No other manufacturer names to compare with.")
+
+        selected_group = st.selectbox(
+            "Assign to manufacturer group — search all names or choose a custom name",
+            options=ordered_options,
+            index=0,
+            key=f"manufacturer_group_{uploaded.name}_{sheet_name}_{index}",
+            help="Leave the detected name selected to keep it as a separate group. Select another name to merge it."
+        )
+        name_to_group[name] = clean_text(selected_group) or name
 
 st.subheader("3. Preview processing")
 st.write(f"**Source rows:** {len(raw_rows):,}  |  **Unique manufacturer names:** {len(all_names):,}")
