@@ -1,6 +1,9 @@
 import io
 import re
+import hashlib
 import zipfile
+import time
+from urllib.parse import urlparse
 from copy import copy
 
 import pandas as pd
@@ -113,6 +116,33 @@ def similar_manufacturers(name, candidates, limit=8):
     ranked = [(candidate, manufacturer_match_score(name, candidate))
               for candidate in candidates if candidate != name]
     return sorted(ranked, key=lambda item: (-item[1], item[0].casefold()))[:limit]
+
+# -------------------------- Online manufacturer research --------------------
+
+def search_manufacturer_online(name, max_results=5):
+    """Search the public web for a manufacturer. Results are evidence, not identity proof."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return {"error": "The ddgs package is not installed. Install it with: python -m pip install ddgs", "results": []}
+
+    query = f'"{name}" manufacturer company official website'
+    try:
+        with DDGS() as ddgs:
+            raw_results = list(ddgs.text(query, max_results=max_results))
+        cleaned = []
+        for item in raw_results:
+            url = clean_text(item.get("href") or item.get("url"))
+            domain = urlparse(url).netloc.lower().removeprefix("www.") if url else ""
+            cleaned.append({
+                "title": clean_text(item.get("title")),
+                "url": url,
+                "domain": domain,
+                "snippet": clean_text(item.get("body") or item.get("snippet")),
+            })
+        return {"query": query, "results": cleaned}
+    except Exception as exc:
+        return {"query": query, "error": f"Search failed: {exc}", "results": []}
 
 # ------------------------------- Excel export --------------------------------
 
@@ -280,7 +310,120 @@ all_names = sorted({
     if clean_text(rec["values"][mi])
 }, key=str.casefold)
 
-st.subheader("2. Review manufacturer names")
+# Research state is kept for the current uploaded workbook and worksheet only.
+workbook_fingerprint = hashlib.sha256(file_bytes).hexdigest()[:12]
+research_key = f"manufacturer_research_{workbook_fingerprint}_{sheet_name}_{int(header_row)}"
+if research_key not in st.session_state:
+    st.session_state[research_key] = {"results": {}, "next_index": 0}
+research_state = st.session_state[research_key]
+
+st.subheader("2. Research manufacturers online")
+st.caption(
+    "Searches public web results for company names, official websites and business information. "
+    "Search results are clues for your review, not proof that two suppliers are the same legal entity."
+)
+researched_count = len(research_state["results"])
+st.write(f"**Researched:** {researched_count:,} / {len(all_names):,} manufacturers")
+st.progress(researched_count / max(1, len(all_names)))
+
+research_col1, research_col2 = st.columns([1, 1])
+with research_col1:
+    batch_size = st.selectbox("Names per search batch", [10, 25, 50], index=1)
+    if st.button("🔎 Research next batch", use_container_width=True, disabled=researched_count >= len(all_names)):
+        remaining = [name for name in all_names if name not in research_state["results"]]
+        batch = remaining[:batch_size]
+        progress = st.progress(0.0)
+        status = st.empty()
+        for index, name in enumerate(batch, start=1):
+            status.write(f"Searching {index} of {len(batch)}: **{name}**")
+            research_state["results"][name] = search_manufacturer_online(name, max_results=5)
+            progress.progress(index / max(1, len(batch)))
+            # A small pause reduces the chance of search-provider throttling.
+            if index < len(batch):
+                time.sleep(0.35)
+        research_state["next_index"] = len(research_state["results"])
+        st.session_state[research_key] = research_state
+        st.rerun()
+with research_col2:
+    if st.button("↻ Clear research results", use_container_width=True, disabled=researched_count == 0):
+        st.session_state[research_key] = {"results": {}, "next_index": 0}
+        st.rerun()
+
+if research_state["results"]:
+    research_rows = []
+    for manufacturer, payload in research_state["results"].items():
+        if payload.get("error"):
+            research_rows.append({
+                "Manufacturer searched": manufacturer,
+                "Search result": "Search unavailable",
+                "Website": "",
+                "What the result says": payload["error"],
+                "Source link": "",
+            })
+        elif not payload.get("results"):
+            research_rows.append({
+                "Manufacturer searched": manufacturer,
+                "Search result": "No results returned",
+                "Website": "",
+                "What the result says": "Try a different spelling or search manually.",
+                "Source link": "",
+            })
+        else:
+            for result in payload["results"]:
+                research_rows.append({
+                    "Manufacturer searched": manufacturer,
+                    "Search result": result["title"],
+                    "Website": result["domain"],
+                    "What the result says": result["snippet"],
+                    "Source link": result["url"],
+                })
+    research_df = pd.DataFrame(research_rows)
+    st.dataframe(
+        research_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Manufacturer searched": st.column_config.TextColumn(width="medium"),
+            "Search result": st.column_config.TextColumn(width="medium"),
+            "Website": st.column_config.TextColumn(width="small"),
+            "What the result says": st.column_config.TextColumn(width="large"),
+            "Source link": st.column_config.LinkColumn("Open source", display_text="Open"),
+        },
+        height=420,
+    )
+    # Surface manufacturers that returned the same non-directory website domain.
+    # This is only a research lead; it is not treated as proof of common ownership.
+    ignored_domains = {
+        "linkedin.com", "facebook.com", "instagram.com", "youtube.com", "x.com",
+        "wikipedia.org", "bloomberg.com", "zoominfo.com", "dnb.com", "justdial.com",
+        "indiamart.com", "tradeindia.com", "alibaba.com", "globalsources.com",
+        "yellowpages.com", "mapquest.com", "crunchbase.com",
+    }
+    domain_to_names = {}
+    for manufacturer, payload in research_state["results"].items():
+        for result in payload.get("results", []):
+            domain = result.get("domain", "")
+            if domain and domain not in ignored_domains:
+                domain_to_names.setdefault(domain, set()).add(manufacturer)
+    shared_domain_rows = []
+    for domain, names in sorted(domain_to_names.items()):
+        if len(names) > 1:
+            ordered_names = sorted(names, key=str.casefold)
+            shared_domain_rows.append({
+                "Manufacturers with this domain": "  ↔  ".join(ordered_names),
+                "Shared website": domain,
+                "Interpretation": "Possible common corporate website; verify legal supplier identity",
+            })
+    if shared_domain_rows:
+        st.markdown("**Possible relationships from shared websites**")
+        st.dataframe(pd.DataFrame(shared_domain_rows), use_container_width=True, hide_index=True)
+
+    st.caption(
+        "Important: search snippets and shared website domains do not establish legal identity. "
+        "Check the linked source and supplier/legal-entity name before merging. No names are merged by online research."
+    )
+
+st.subheader("3. Review manufacturer names")
 st.caption(
     "Review all detected names in one compact table. Use the dropdown in the last column "
     "to merge names; leave the original name selected to keep it separate."
@@ -340,7 +483,7 @@ name_to_group = {
     for _, row in edited_mapping.iterrows()
 }
 
-st.subheader("3. Preview processing")
+st.subheader("4. Preview processing")
 st.write(f"**Source rows:** {len(raw_rows):,}  |  **Unique manufacturer names:** {len(all_names):,}")
 preview_records = []
 for rec in raw_rows:
@@ -397,7 +540,7 @@ if not preview_records:
     st.warning("No manufacturer assignments found. Check the selected columns.")
     st.stop()
 
-st.subheader("4. Choose output")
+st.subheader("5. Choose output")
 output_mode = st.radio(
     "Output format",
     ["Both combined and individual files", "One combined sorted workbook", "Individual manufacturer workbooks"],
