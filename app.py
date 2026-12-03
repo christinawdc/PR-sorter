@@ -117,10 +117,17 @@ def similar_manufacturers(name, candidates, limit=8):
 # ------------------------------- Excel export --------------------------------
 
 def copy_cell(src, dst):
+    """Copy a cell safely between workbooks without reusing style-table IDs."""
     dst.value = src.value
     if src.has_style:
-        dst._style = copy(src._style)
-    if src.number_format:
+        # Copy style components individually so the destination workbook registers
+        # them in its own style tables. Copying src._style directly can leave invalid
+        # font/fill/border IDs when exporting to a new Workbook().
+        dst.font = copy(src.font)
+        dst.fill = copy(src.fill)
+        dst.border = copy(src.border)
+        dst.alignment = copy(src.alignment)
+        dst.protection = copy(src.protection)
         dst.number_format = src.number_format
     if src.hyperlink:
         dst._hyperlink = copy(src.hyperlink)
@@ -159,10 +166,16 @@ def build_output_workbook(source_wb, sheet_name, header_row, headers, output_rec
     dst.cell(header_row, assigned_col).value = "Assigned Manufacturer"
     dst.cell(header_row, assigned_part_col).value = "Assigned Manufacturer Part No."
     for c in [assigned_col, assigned_part_col]:
-        dst.cell(header_row, c)._style = copy(src.cell(header_row, min(c-1, src.max_column))._style)
-        dst.cell(header_row, c).font = copy(dst.cell(header_row, c).font)
-        dst.cell(header_row, c).font = copy(dst.cell(header_row, c).font)
-        dst.cell(header_row, c).font = copy(dst.cell(header_row, c).font)
+        # Use the last source header cell as a visual template, copying each style
+        # component into the destination workbook's own style tables.
+        template = src.cell(header_row, src.max_column)
+        target = dst.cell(header_row, c)
+        target.font = copy(template.font)
+        target.fill = copy(template.fill)
+        target.border = copy(template.border)
+        target.alignment = copy(template.alignment)
+        target.protection = copy(template.protection)
+        target.number_format = template.number_format
 
     # Preserve original rows in sorted order, including duplicates across manufacturers.
     for out_r, rec in enumerate(output_records, start=header_row + 1):
@@ -269,49 +282,63 @@ all_names = sorted({
 
 st.subheader("2. Review manufacturer names")
 st.caption(
-    "Choose the final group for each detected name. The suggested matches are only shortcuts; "
-    "names stay separate unless you deliberately assign them to the same group."
+    "Review all detected names in one compact table. Use the dropdown in the last column "
+    "to merge names; leave the original name selected to keep it separate."
 )
 
-with st.expander("＋ Create your own manufacturer group names", expanded=True):
+with st.expander("＋ Add custom manufacturer names", expanded=False):
     custom_names_text = st.text_area(
-        "Add one or more clean manufacturer names (one per line)",
+        "Add clean manufacturer names (one per line)",
         placeholder="Example:\nFlowserve\nPeroni Pumps\nMy preferred manufacturer name",
         key=f"custom_manufacturers_{uploaded.name}_{sheet_name}",
-        help="These names become selectable for every detected manufacturer below."
+        help="Every name added here becomes an option in the assignment dropdowns."
     )
 custom_names = list(dict.fromkeys(
     clean_text(line) for line in custom_names_text.splitlines() if clean_text(line)
 ))
 
-# Custom names are included in every selector, so a name you add above can be
-# selected for any detected manufacturer during this same review pass.
+# Every detected and custom name is available in each table dropdown.
 all_group_options = list(dict.fromkeys(all_names + custom_names))
-name_to_group = {}
+mapping_rows = []
+for name in all_names:
+    matches = similar_manufacturers(name, [candidate for candidate in all_group_options if candidate != name], limit=5)
+    mapping_rows.append({
+        "Detected manufacturer": name,
+        "Similar suggestions": "  ·  ".join(
+            f"{candidate} ({score:.1f}%)" for candidate, score in matches[:4]
+        ) or "—",
+        "Assign to manufacturer": name,
+    })
 
-for index, name in enumerate(all_names):
-    matches = similar_manufacturers(name, all_group_options, limit=8)
-    suggested_names = [candidate for candidate, _score in matches]
-    # Suggestions appear first; the rest of the complete list remains searchable.
-    ordered_options = list(dict.fromkeys([name] + suggested_names + all_group_options))
+mapping_df = pd.DataFrame(mapping_rows)
+edited_mapping = st.data_editor(
+    mapping_df,
+    use_container_width=True,
+    hide_index=True,
+    height=min(560, max(220, 38 * (len(mapping_df) + 1))),
+    column_config={
+        "Detected manufacturer": st.column_config.TextColumn(
+            "Detected manufacturer", width="large", disabled=True
+        ),
+        "Similar suggestions": st.column_config.TextColumn(
+            "Similar suggestions", width="large", disabled=True,
+            help="Up to four closest alternatives with similarity scores. Suggestions do not merge names."
+        ),
+        "Assign to manufacturer": st.column_config.SelectboxColumn(
+            "Assign to manufacturer", width="large", options=all_group_options,
+            required=True,
+            help="Choose any detected or custom manufacturer name. Leave unchanged to keep separate."
+        ),
+    },
+    key=f"mapping_table_{uploaded.name}_{sheet_name}",
+)
 
-    with st.container(border=True):
-        st.markdown(f"**{name}**")
-        if matches:
-            st.caption("Closest matches: " + "  ·  ".join(
-                f"{candidate} ({score:.1f}%)" for candidate, score in matches[:5]
-            ))
-        else:
-            st.caption("No other manufacturer names to compare with.")
-
-        selected_group = st.selectbox(
-            "Assign to manufacturer group — search all names or choose a custom name",
-            options=ordered_options,
-            index=0,
-            key=f"manufacturer_group_{uploaded.name}_{sheet_name}_{index}",
-            help="Leave the detected name selected to keep it as a separate group. Select another name to merge it."
-        )
-        name_to_group[name] = clean_text(selected_group) or name
+name_to_group = {
+    clean_text(row["Detected manufacturer"]): (
+        clean_text(row["Assign to manufacturer"]) or clean_text(row["Detected manufacturer"])
+    )
+    for _, row in edited_mapping.iterrows()
+}
 
 st.subheader("3. Preview processing")
 st.write(f"**Source rows:** {len(raw_rows):,}  |  **Unique manufacturer names:** {len(all_names):,}")
